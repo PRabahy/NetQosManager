@@ -63,8 +63,10 @@ internal static class Fmt
         if (a == null || b == null) return a == null ? (b == null ? 0 : 1) : -1;
         int c = a.AddressFamily.CompareTo(b.AddressFamily);
         if (c != 0) return c;
-        c = a.GetAddressBytes().AsSpan().SequenceCompareTo(b.GetAddressBytes());
-        return c != 0 ? c : aPort.CompareTo(bPort);
+        byte[] x = a.GetAddressBytes(), y = b.GetAddressBytes();
+        for (int i = 0; i < x.Length; i++)
+            if (x[i] != y[i]) return x[i].CompareTo(y[i]);
+        return aPort.CompareTo(bPort);
     }
 }
 
@@ -112,32 +114,29 @@ internal sealed class SortState
 internal static class ProcessNames
 {
     private static readonly Dictionary<int, string> Cache = new();
-    private static long _clearedAt = Environment.TickCount64;
+    private static long _clearedAt = Clock.Now;
 
     public static string Get(int pid)
     {
         if (pid == 0) return "Idle / kernel";
         if (pid == 4) return "System";
-        if (Environment.TickCount64 - _clearedAt > 60_000)
+        if (Clock.Now - _clearedAt > 60_000)
         {
             Cache.Clear();
-            _clearedAt = Environment.TickCount64;
+            _clearedAt = Clock.Now;
         }
         if (Cache.TryGetValue(pid, out var name)) return name;
-        try
+
+        // One lookup costs as much as listing every process, so read all names at once.
+        foreach (var p in Process.GetProcesses())
         {
-            using var p = Process.GetProcessById(pid);
-            name = p.ProcessName;
+            using (p)
+            {
+                try { Cache[p.Id] = p.ProcessName; }
+                catch (InvalidOperationException) { } // just exited
+            }
         }
-        catch (ArgumentException)
-        {
-            name = $"(exited {pid})";
-        }
-        catch (InvalidOperationException)
-        {
-            name = $"(exited {pid})";
-        }
-        Cache[pid] = name;
+        if (!Cache.TryGetValue(pid, out name)) Cache[pid] = name = $"(exited {pid})";
         return name;
     }
 }
@@ -158,7 +157,7 @@ internal static class Admin
     {
         try
         {
-            Process.Start(new ProcessStartInfo(Environment.ProcessPath!) { UseShellExecute = true, Verb = "runas" });
+            Process.Start(new ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = true, Verb = "runas" });
             return true;
         }
         catch (Win32Exception)

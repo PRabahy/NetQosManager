@@ -28,5 +28,5 @@ internal static class NetworkWatch
     public static int Version => Volatile.Read(ref _version);
 
     public static bool IsStale(int version, long refreshedAt) =>
-        version != Version || Environment.TickCount64 - refreshedAt > MaxAgeMs;
+        version != Version || Clock.Now - refreshedAt > MaxAgeMs;
 }

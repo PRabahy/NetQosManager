@@ -229,8 +229,8 @@ internal sealed class MainForm : Form
     {
         // While covered, the timer keeps its pace to notice within a second when the window shows again.
         _covered = !_minimized && WindowCover.IsHidden(Handle);
-        if (_covered && Environment.TickCount64 - _sampledAt < HiddenRefreshMs) return;
-        _sampledAt = Environment.TickCount64;
+        if (_covered && Clock.Now - _sampledAt < HiddenRefreshMs) return;
+        _sampledAt = Clock.Now;
 
         if (_monitor == null)
         {
@@ -247,7 +247,7 @@ internal sealed class MainForm : Form
             return;
         }
 
-        long now = Environment.TickCount64;
+        long now = Clock.Now;
         double secs = _prevTick == 0 ? 1.0 : Math.Max(0.2, (now - _prevTick) / 1000.0);
         _prevTick = now;
         _monitor.DetectPortOrder();
@@ -305,8 +305,8 @@ internal sealed class MainForm : Form
     private void ForgetOldRows(int currentCount)
     {
         if (_rowCache.Count == currentCount) return;
-        foreach (var (k, r) in _rowCache)
-            if (r.RefreshId != _refreshId) _rowCache.Remove(k);
+        var gone = _rowCache.Where(kv => kv.Value.RefreshId != _refreshId).Select(kv => kv.Key).ToList();
+        foreach (var k in gone) _rowCache.Remove(k);
     }
 
     /// <summary>Fills in TCP state from the connection table.</summary>
@@ -342,7 +342,7 @@ internal sealed class MainForm : Form
             return;
         }
 
-        long now = Environment.TickCount64;
+        long now = Clock.Now;
         List<TableEntry> table;
         try
         {
@@ -443,7 +443,7 @@ internal sealed class MainForm : Form
 
     private void RenderTraffic()
     {
-        long now = Environment.TickCount64;
+        long now = Clock.Now;
         IEnumerable<TrafficRow> conns = _connRows;
         if (_hideIdle.Checked)
             conns = LimitedMode ? conns.Where(IsActiveConnection) : conns.Where(r => now - r.LastSeen <= 10_000);

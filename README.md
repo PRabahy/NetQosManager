@@ -6,9 +6,9 @@ throttle uploads with Windows Policy-based QoS, without typing `New-NetQosPolicy
 ## Download
 
 1. Get `NetQosManager.exe` from the [latest release](https://github.com/PRabahy/NetQosManager/releases/latest).
-   It's a single file: nothing to install, and .NET is included.
+   It's a single small file with nothing to install.
 2. Run it. The app isn't code-signed, so Windows SmartScreen may warn about an unknown publisher. If you trust it,
-   choose **More info**, then **Run anyway**. The first start can take several seconds while antivirus scans the file.
+   choose **More info**, then **Run anyway**.
 3. Click **Restart as administrator** to see per-connection speeds and to throttle uploads.
 
 To remove it, delete the file. Limits created in the app last until you delete them or reboot.
@@ -29,9 +29,8 @@ To remove it, delete the file. Limits created in the app last until you delete t
 
 ## Requirements
 
-- Windows 10/11, 64-bit
-- Nothing else for the release download. To build it yourself: the
-  [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
+- Windows 11, or Windows 10 version 1903 or later, 64-bit. The app uses .NET Framework 4.8, which is part of Windows.
+- To build it yourself: the [.NET SDK](https://dotnet.microsoft.com/download), version 8 or later.
 - Administrator rights for per-connection speeds and for changing policies. The app starts unelevated and
   offers **Restart as administrator**.
 
@@ -49,13 +48,7 @@ In the limited view, **Hide listening / closed** shows only active TCP connectio
 
 ```powershell
 dotnet build -c Release
-.\bin\Release\net8.0-windows\NetQosManager.exe
-```
-
-To make the single-file version that needs no .NET install (only `publish\NetQosManager.exe` is needed):
-
-```powershell
-dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -o publish
+.\bin\Release\net48\NetQosManager.exe
 ```
 
 ### Self-test
@@ -64,7 +57,7 @@ A read-only, headless check that measures traffic for about 6 seconds and lists 
 elevated prompt:
 
 ```powershell
-.\bin\Release\net8.0-windows\NetQosManager.exe --selftest .\selftest-report.txt
+.\bin\Release\net48\NetQosManager.exe --selftest .\selftest-report.txt
 ```
 
 ## How it works

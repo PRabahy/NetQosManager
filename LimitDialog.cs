@@ -19,7 +19,7 @@ internal sealed class LimitDialog : Form
         Padding = new Padding(10);
 
         decimal current = policy.ThrottleBps > 0 ? policy.ThrottleBps / 1_000_000m : 100m;
-        _rate.Value = Math.Clamp(Math.Round(current, 1), _rate.Minimum, _rate.Maximum);
+        _rate.Value = Math.Min(Math.Max(Math.Round(current, 1), _rate.Minimum), _rate.Maximum);
 
         var layout = new FlowLayoutPanel { FlowDirection = FlowDirection.TopDown, AutoSize = true, WrapContents = false };
         layout.Controls.Add(new Label { Text = $"Policy: {policy.Name}", AutoSize = true });

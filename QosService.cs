@@ -1,7 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Text;
-using System.Text.Json;
+using System.Web.Script.Serialization;
 
 namespace NetQosManager;
 
@@ -85,9 +85,14 @@ internal sealed class QosPolicy
 
     private static bool PrefixContains(string prefix, IPAddress ip)
     {
-        if (IPNetwork.TryParse(prefix, out var net))
-            return ip.AddressFamily == net.BaseAddress.AddressFamily && net.Contains(ip);
-        return IPAddress.TryParse(prefix, out var single) && single.Equals(ip);
+        var parts = prefix.Split('/');
+        if (parts.Length > 2 || !IPAddress.TryParse(parts[0], out var network) || network.AddressFamily != ip.AddressFamily) return false;
+        byte[] a = network.GetAddressBytes(), b = ip.GetAddressBytes();
+        int bits = a.Length * 8;
+        if (parts.Length == 2 && (!int.TryParse(parts[1], out bits) || bits < 0 || bits > a.Length * 8)) return false;
+        for (int i = 0; i < bits; i++)
+            if (((a[i / 8] ^ b[i / 8]) & (0x80 >> (i % 8))) != 0) return false;
+        return true;
     }
 }
 
@@ -113,37 +118,42 @@ internal static class QosService
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
         };
-        foreach (var a in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand" })
-            psi.ArgumentList.Add(a);
-        psi.ArgumentList.Add(Convert.ToBase64String(Encoding.Unicode.GetBytes(Prelude + script)));
+        psi.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " +
+                        Convert.ToBase64String(Encoding.Unicode.GetBytes(Prelude + script)); // base64 needs no quoting
 
         using var p = Process.Start(psi) ?? throw new InvalidOperationException("Could not start powershell.exe");
         var stdout = p.StandardOutput.ReadToEndAsync();
         var stderr = p.StandardError.ReadToEndAsync();
-        await p.WaitForExitAsync().ConfigureAwait(false);
-        return new PsResult(p.ExitCode, await stdout.ConfigureAwait(false), await stderr.ConfigureAwait(false));
+        string output = await stdout.ConfigureAwait(false), error = await stderr.ConfigureAwait(false);
+        p.WaitForExit(); // both streams have ended, so this is immediate
+        return new PsResult(p.ExitCode, output, error);
     }
 
     private static string B64Json(object value) =>
-        Convert.ToBase64String(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(value)));
+        Convert.ToBase64String(Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(value)));
 
-    private static JsonDocument? LastJson(string stdout)
+    private static Dictionary<string, object?>? LastJson(string stdout)
     {
-        var line = stdout.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.StartsWith('{'));
+        var line = stdout.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.StartsWith("{", StringComparison.Ordinal));
         if (line == null) return null;
-        try { return JsonDocument.Parse(line); } catch (JsonException) { return null; }
+        try { return new JavaScriptSerializer { MaxJsonLength = int.MaxValue }.Deserialize<Dictionary<string, object?>>(line); }
+        catch (ArgumentException) { return null; }
     }
 
-    private static IEnumerable<JsonElement> AsArray(JsonElement e) =>
-        e.ValueKind == JsonValueKind.Array ? e.EnumerateArray()
-        : e.ValueKind == JsonValueKind.Null || e.ValueKind == JsonValueKind.Undefined ? Enumerable.Empty<JsonElement>()
-        : new[] { e };
+    // PowerShell writes a one-item list as the item itself.
+    private static IEnumerable<object> AsArray(object? value) => value switch
+    {
+        null => Enumerable.Empty<object>(),
+        System.Collections.ArrayList list => list.Cast<object>(),
+        object[] array => array,
+        _ => new[] { value },
+    };
 
-    private static string Str(JsonElement e, string name) =>
-        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+    private static string Str(Dictionary<string, object?> e, string name) =>
+        e.TryGetValue(name, out var v) && v is string s ? s : "";
 
-    private static long Num(JsonElement e, string name) =>
-        e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number && v.TryGetInt64(out var n) ? n : 0;
+    private static long Num(Dictionary<string, object?> e, string name) =>
+        !e.TryGetValue(name, out var v) ? 0 : v switch { int i => i, long l => l, _ => 0 };
 
     private const string ListScript = @"
 $errors = @()
@@ -178,38 +188,36 @@ try { $all += @(Get-NetQosPolicy | ForEach-Object { Convert-Policy $_ 'Persisten
         var errors = new List<string>();
         var raw = new List<(string Store, QosPolicy P)>();
 
-        using (var doc = LastJson(r.Stdout))
+        var doc = LastJson(r.Stdout);
+        if (doc == null)
         {
-            if (doc == null)
+            errors.Add("PowerShell returned no data. " + r.Stderr.Trim());
+        }
+        else
+        {
+            if (doc.TryGetValue("Errors", out var errs))
+                errors.AddRange(AsArray(errs).Select(e => e.ToString()).Where(s => s.Length > 0));
+            if (doc.TryGetValue("Policies", out var pols))
             {
-                errors.Add("PowerShell returned no data. " + r.Stderr.Trim());
-            }
-            else
-            {
-                if (doc.RootElement.TryGetProperty("Errors", out var errs))
-                    errors.AddRange(AsArray(errs).Select(e => e.ToString()).Where(s => s.Length > 0));
-                if (doc.RootElement.TryGetProperty("Policies", out var pols))
+                foreach (var e in AsArray(pols).OfType<Dictionary<string, object?>>())
                 {
-                    foreach (var e in AsArray(pols))
+                    raw.Add((Str(e, "Store"), new QosPolicy
                     {
-                        raw.Add((Str(e, "Store"), new QosPolicy
-                        {
-                            Name = Str(e, "Name"),
-                            Owner = Str(e, "Owner"),
-                            App = Str(e, "App"),
-                            Protocol = Str(e, "Protocol"),
-                            DstPrefix = Str(e, "DstPrefix"),
-                            DstPortStart = (int)Num(e, "DstPortStart"),
-                            DstPortEnd = (int)Num(e, "DstPortEnd"),
-                            SrcPrefix = Str(e, "SrcPrefix"),
-                            SrcPortStart = (int)Num(e, "SrcPortStart"),
-                            SrcPortEnd = (int)Num(e, "SrcPortEnd"),
-                            Uri = Str(e, "Uri"),
-                            Template = Str(e, "Template"),
-                            ThrottleBps = (ulong)Math.Max(0, Num(e, "Throttle")),
-                            Dscp = (int)Num(e, "Dscp"),
-                        }));
-                    }
+                        Name = Str(e, "Name"),
+                        Owner = Str(e, "Owner"),
+                        App = Str(e, "App"),
+                        Protocol = Str(e, "Protocol"),
+                        DstPrefix = Str(e, "DstPrefix"),
+                        DstPortStart = (int)Num(e, "DstPortStart"),
+                        DstPortEnd = (int)Num(e, "DstPortEnd"),
+                        SrcPrefix = Str(e, "SrcPrefix"),
+                        SrcPortStart = (int)Num(e, "SrcPortStart"),
+                        SrcPortEnd = (int)Num(e, "SrcPortEnd"),
+                        Uri = Str(e, "Uri"),
+                        Template = Str(e, "Template"),
+                        ThrottleBps = (ulong)Math.Max(0, Num(e, "Throttle")),
+                        Dscp = (int)Num(e, "Dscp"),
+                    }));
                 }
             }
         }
@@ -269,10 +277,10 @@ try {{
   [pscustomobject]@{{ Ok = $false; Error = $_.Exception.Message }} | ConvertTo-Json -Compress
 }}";
         var r = await RunAsync(script).ConfigureAwait(false);
-        using var doc = LastJson(r.Stdout);
+        var doc = LastJson(r.Stdout);
         if (doc == null) return (false, "No response from PowerShell. " + r.Stderr.Trim());
-        bool ok = doc.RootElement.TryGetProperty("Ok", out var okEl) && okEl.ValueKind == JsonValueKind.True;
-        return (ok, Str(doc.RootElement, "Error"));
+        bool ok = doc.TryGetValue("Ok", out var okValue) && okValue is true;
+        return (ok, Str(doc, "Error"));
     }
 
     public static async Task<(bool Ok, string Error)> SetLimitAsync(QosPolicy policy, ulong bitsPerSecond)
@@ -288,10 +296,10 @@ try {{
   [pscustomobject]@{{ Ok = $false; Error = $_.Exception.Message }} | ConvertTo-Json -Compress
 }}";
         var r = await RunAsync(script).ConfigureAwait(false);
-        using var doc = LastJson(r.Stdout);
+        var doc = LastJson(r.Stdout);
         if (doc == null) return (false, "No response from PowerShell. " + r.Stderr.Trim());
-        bool ok = doc.RootElement.TryGetProperty("Ok", out var okEl) && okEl.ValueKind == JsonValueKind.True;
-        return (ok, Str(doc.RootElement, "Error"));
+        bool ok = doc.TryGetValue("Ok", out var okValue) && okValue is true;
+        return (ok, Str(doc, "Error"));
     }
 
     /// <summary>A New-NetQosPolicy command that recreates the policy (for copying to the clipboard).</summary>
@@ -347,9 +355,9 @@ foreach ($n in @($names)) {{
 [pscustomobject]@{{ Messages = @($msgs) }} | ConvertTo-Json -Compress
 ";
         var r = await RunAsync(script).ConfigureAwait(false);
-        using var doc = LastJson(r.Stdout);
+        var doc = LastJson(r.Stdout);
         if (doc == null) return new List<string> { "No response from PowerShell. " + r.Stderr.Trim() };
-        return doc.RootElement.TryGetProperty("Messages", out var m)
+        return doc.TryGetValue("Messages", out var m)
             ? AsArray(m).Select(e => e.ToString()).ToList()
             : new List<string>();
     }

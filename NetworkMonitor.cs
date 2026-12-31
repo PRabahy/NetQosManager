@@ -30,9 +30,12 @@ internal readonly struct ConnKey : IEquatable<ConnKey>
 
     public override int GetHashCode()
     {
-        var h = new HashCode();
-        h.Add(Pid); h.Add(Proto); h.Add(L0); h.Add(L1); h.Add(R0); h.Add(R1); h.Add(LPortRaw); h.Add(RPortRaw);
-        return h.ToHashCode();
+        const ulong Prime = 0x9E3779B97F4A7C15;
+        ulong h = (uint)Pid | (ulong)Proto << 32;
+        h = (h ^ L0) * Prime; h = (h ^ h >> 32 ^ L1) * Prime;
+        h = (h ^ h >> 32 ^ R0) * Prime; h = (h ^ h >> 32 ^ R1) * Prime;
+        h = (h ^ h >> 32 ^ ((uint)LPortRaw << 16 | RPortRaw)) * Prime;
+        return (int)(h >> 32);
     }
 
     public IPAddress LocalAddress => ToIp(V6, L0, L1);
@@ -42,8 +45,8 @@ internal readonly struct ConnKey : IEquatable<ConnKey>
     {
         if (!v6) return new IPAddress(BitConverter.GetBytes((uint)a0));
         var b = new byte[16];
-        BitConverter.TryWriteBytes(b.AsSpan(0, 8), a0);
-        BitConverter.TryWriteBytes(b.AsSpan(8, 8), a1);
+        BitConverter.GetBytes(a0).CopyTo(b, 0);
+        BitConverter.GetBytes(a1).CopyTo(b, 8);
         return new IPAddress(b, scope);
     }
 }
@@ -113,7 +116,8 @@ internal sealed unsafe class NetworkMonitor : IDisposable
         _started = true;
 
         _callback = OnEvent;
-        _logfile = (EVENT_TRACE_LOGFILEW*)NativeMemory.AllocZeroed((nuint)sizeof(EVENT_TRACE_LOGFILEW));
+        _logfile = (EVENT_TRACE_LOGFILEW*)Marshal.AllocHGlobal(sizeof(EVENT_TRACE_LOGFILEW));
+        *_logfile = default;
         _namePtr = Marshal.StringToHGlobalUni(SessionName);
         _logfile->LoggerName = _namePtr;
         _logfile->ProcessTraceMode = Etw.PROCESS_TRACE_MODE_REAL_TIME | Etw.PROCESS_TRACE_MODE_EVENT_RECORD;
@@ -122,7 +126,7 @@ internal sealed unsafe class NetworkMonitor : IDisposable
         _traceHandle = Etw.OpenTraceW(_logfile);
         if (_traceHandle == Etw.INVALID_PROCESSTRACE_HANDLE)
         {
-            int e = Marshal.GetLastPInvokeError();
+            int e = Marshal.GetLastWin32Error();
             Stop();
             throw new Win32Exception(e, $"OpenTrace failed (error {e})");
         }
@@ -217,7 +221,7 @@ internal sealed unsafe class NetworkMonitor : IDisposable
 
             if (_portMode < 0 && proto == 6) SamplePort(key.LPortRaw);
 
-            long now = Environment.TickCount64;
+            long now = Clock.Now;
             lock (_lock)
             {
                 if (!_conns.TryGetValue(key, out var c))
@@ -297,7 +301,7 @@ internal sealed unsafe class NetworkMonitor : IDisposable
         AddAddress(set, IPAddress.Loopback);
         AddAddress(set, IPAddress.IPv6Loopback);
         _localAddresses = set;
-        _localRefreshedAt = Environment.TickCount64;
+        _localRefreshedAt = Clock.Now;
     }
 
     private static void AddAddress(HashSet<(bool, ulong, ulong)> set, IPAddress a)
@@ -329,7 +333,7 @@ internal sealed unsafe class NetworkMonitor : IDisposable
     /// <summary>Forgets connections that have been quiet for longer than idleMs.</summary>
     public void Prune(long idleMs)
     {
-        long now = Environment.TickCount64;
+        long now = Clock.Now;
         lock (_lock)
         {
             List<ConnKey>? dead = null;
@@ -364,7 +368,7 @@ internal sealed unsafe class NetworkMonitor : IDisposable
         bool exited = _thread == null || _thread.Join(3000);
         if (exited)
         {
-            if (_logfile != null) { NativeMemory.Free(_logfile); _logfile = null; }
+            if (_logfile != null) { Marshal.FreeHGlobal((IntPtr)_logfile); _logfile = null; }
             if (_namePtr != IntPtr.Zero) { Marshal.FreeHGlobal(_namePtr); _namePtr = IntPtr.Zero; }
         }
         // If the consumer thread is stuck, leak the small native buffers rather than free memory ETW may still use.

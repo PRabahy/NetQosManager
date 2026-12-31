@@ -73,12 +73,12 @@ internal sealed class TrafficListView : DoubleBufferedListView
     protected override void WndProc(ref Message m)
     {
         // By default every change of the row count repaints the whole list, even for rows that are off screen.
-        if (m.Msg == LVM_SETITEMCOUNT) m.LParam = LVSICF_NOINVALIDATEALL;
+        if (m.Msg == LVM_SETITEMCOUNT) m.LParam = (IntPtr)LVSICF_NOINVALIDATEALL;
 
         // WinForms handles a custom draw callback for every cell, only to support colors and fonts not used here.
         if (m.Msg == WM_REFLECT_NOTIFY && Marshal.ReadInt32(m.LParam, 2 * IntPtr.Size) == NM_CUSTOMDRAW)
         {
-            m.Result = 0; // CDRF_DODEFAULT
+            m.Result = IntPtr.Zero; // CDRF_DODEFAULT
             return;
         }
         base.WndProc(ref m);

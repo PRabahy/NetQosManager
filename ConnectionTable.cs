@@ -152,7 +152,7 @@ internal sealed class AdapterCounter
             }
         }
 
-        long now = Environment.TickCount64;
+        long now = Clock.Now;
         double secs = (now - _tick) / 1000.0;
         _last = current;
         _tick = now;
@@ -162,7 +162,7 @@ internal sealed class AdapterCounter
     private void Refresh()
     {
         _version = NetworkWatch.Version;
-        _refreshedAt = Environment.TickCount64;
+        _refreshedAt = Clock.Now;
         _adapters = NetworkInterface.GetAllNetworkInterfaces()
             .Where(ni => ni.OperationalStatus == OperationalStatus.Up &&
                          ni.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel))

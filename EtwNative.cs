@@ -3,6 +3,7 @@ using System.Runtime.InteropServices;
 namespace NetQosManager;
 
 // Hand-written ETW interop (x64 layouts). Sizes are asserted in EtwLayout.Verify().
+// Text buffers are ushort, not char: .NET Framework rejects pointers to structs that contain char.
 
 [StructLayout(LayoutKind.Sequential)]
 internal struct WNODE_HEADER
@@ -43,7 +44,7 @@ internal struct EVENT_TRACE_PROPERTIES
 internal unsafe struct TraceProperties
 {
     public EVENT_TRACE_PROPERTIES Props;
-    public fixed char LoggerName[1024];
+    public fixed ushort LoggerName[1024];
 }
 
 [StructLayout(LayoutKind.Sequential)]
@@ -56,10 +57,10 @@ internal struct SYSTEMTIME
 internal unsafe struct TIME_ZONE_INFORMATION
 {
     public int Bias;
-    public fixed char StandardName[32];
+    public fixed ushort StandardName[32];
     public SYSTEMTIME StandardDate;
     public int StandardBias;
-    public fixed char DaylightName[32];
+    public fixed ushort DaylightName[32];
     public SYSTEMTIME DaylightDate;
     public int DaylightBias;
 }

@@ -172,7 +172,7 @@ internal sealed class ThrottleDialog : Form
     private static string Sanitize(string s)
     {
         var cleaned = Regex.Replace(s, @"[^A-Za-z0-9 _.()\-]", "-");
-        return cleaned.Length > 64 ? cleaned[..64] : cleaned;
+        return cleaned.Length > 64 ? cleaned.Substring(0, 64) : cleaned;
     }
 
     private void Fail(string message, Control focus)

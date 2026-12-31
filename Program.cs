@@ -15,7 +15,8 @@ internal static class Program
             return SelfTest.Run(path);
         }
 
-        ApplicationConfiguration.Initialize();
+        Application.EnableVisualStyles();
+        Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new MainForm());
         return 0;
     }
@@ -62,11 +63,11 @@ internal static class SelfTest
             using var mon = new NetworkMonitor();
             mon.Start();
             L("ETW session started.");
-            long t0 = Environment.TickCount64;
+            long t0 = Clock.Now;
             Thread.Sleep(6000);
             mon.DetectPortOrder();
             var snap = mon.Snapshot();
-            double secs = (Environment.TickCount64 - t0) / 1000.0;
+            double secs = (Clock.Now - t0) / 1000.0;
             L($"Captured {secs:0.0} s. Consumer running: {!mon.ConsumerExited} (status {mon.ProcessTraceStatus}).");
             L("Port byte order: " + mon.PortOrderDescription);
             L("Event counts by ID: " + mon.EventCountsDescription());
