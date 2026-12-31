@@ -3,6 +3,16 @@
 A small Windows app that shows how much network traffic each process and connection is using, and lets you
 throttle uploads with Windows Policy-based QoS, without typing `New-NetQosPolicy` commands.
 
+## Download
+
+1. Get `NetQosManager.exe` from the [latest release](https://github.com/PRabahy/NetQosManager/releases/latest).
+   It's a single file: nothing to install, and .NET is included.
+2. Run it. The app isn't code-signed, so Windows SmartScreen may warn about an unknown publisher. If you trust it,
+   choose **More info**, then **Run anyway**. The first start can take several seconds while antivirus scans the file.
+3. Click **Restart as administrator** to see per-connection speeds and to throttle uploads.
+
+To remove it, delete the file. Limits created in the app last until you delete them or reboot.
+
 ## Features
 
 - **Live traffic per connection**: process, PID, protocol, local and remote endpoints, upload and download
@@ -20,7 +30,8 @@ throttle uploads with Windows Policy-based QoS, without typing `New-NetQosPolicy
 ## Requirements
 
 - Windows 10/11, 64-bit
-- [.NET 8 Desktop Runtime](https://dotnet.microsoft.com/download/dotnet/8.0) (the .NET 8 SDK to build)
+- Nothing else for the release download. To build it yourself: the
+  [.NET 8 SDK](https://dotnet.microsoft.com/download/dotnet/8.0).
 - Administrator rights for per-connection speeds and for changing policies. The app starts unelevated and
   offers **Restart as administrator**.
 
@@ -39,6 +50,12 @@ In the limited view, **Hide listening / closed** shows only active TCP connectio
 ```powershell
 dotnet build -c Release
 .\bin\Release\net8.0-windows\NetQosManager.exe
+```
+
+To make the single-file version that needs no .NET install (only `publish\NetQosManager.exe` is needed):
+
+```powershell
+dotnet publish -c Release -r win-x64 --self-contained -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:DebugType=none -o publish
 ```
 
 ### Self-test
@@ -77,3 +94,7 @@ matched by port. QoS throttling affects **outbound** traffic only.
 
 Some backup tools report a speed of 0 B/s while throttled even though data keeps flowing. Check the
 amount backed up instead.
+
+## License
+
+[MIT](LICENSE)
