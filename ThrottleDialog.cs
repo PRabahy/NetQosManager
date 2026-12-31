@@ -125,26 +125,21 @@ internal sealed class ThrottleDialog : Form
         }
 
         bool kernelTraffic = row.Pid is 0 or 4;
+        bool hasPort = row.RemotePort > 0;
         bool sharedHost = row.Process.Equals("svchost", StringComparison.OrdinalIgnoreCase);
-        if (kernelTraffic)
-        {
-            _useApp.Enabled = false;
-        }
-        else
-        {
-            _app.Text = row.Process + ".exe";
-        }
+        _useApp.Enabled = !kernelTraffic;
+        if (row.HasProgram) _app.Text = row.Process + ".exe";
 
         bool byApp = _focus switch
         {
-            ThrottleFocus.App => !kernelTraffic,
+            ThrottleFocus.App => row.HasProgram,
             ThrottleFocus.Port => false,
-            _ => !kernelTraffic && !sharedHost,
+            _ => row.HasProgram && !sharedHost,
         };
         _useApp.Checked = byApp;
-        _usePort.Checked = !byApp && row.RemotePort > 0;
+        _usePort.Checked = !byApp && hasPort;
 
-        string baseName = byApp ? $"Limit {row.Process}" : $"Limit port {row.RemotePort}";
+        string baseName = byApp ? $"Limit {row.Process}" : hasPort ? $"Limit port {row.RemotePort}" : "Throttle";
         _name.Text = Sanitize(baseName);
     }
 

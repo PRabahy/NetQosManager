@@ -16,11 +16,12 @@ To remove it, delete the file. Limits created in the app last until you delete t
 ## Features
 
 - **Live traffic per connection**: process, PID, protocol, local and remote endpoints, upload and download
-  rates and totals, refreshed every second. Covers TCP and UDP over IPv4 and IPv6, including kernel traffic
+  rates and totals. Covers TCP and UDP over IPv4 and IPv6, including kernel traffic
   such as SMB file sharing (shown as `System`).
 - **Light when idle**: while the window is minimized or completely covered by other windows, the list stops
   updating and only the counters are read, every 10 seconds. It catches up when the window shows again.
 - **Group by process**: a tree view with one row per process and its connections nested underneath.
+- **Update speed**: refresh every 1, 2 or 5 seconds. Slower updates use less CPU.
 - **Sortable columns**: click a header to sort, click again to reverse.
 - **Throttle uploads**: create a QoS throttle policy from a selected row, by application and/or remote port.
 - **Policy list**: shows every QoS policy with its conditions, its limit and the upload currently flowing
@@ -30,6 +31,7 @@ To remove it, delete the file. Limits created in the app last until you delete t
 ## Requirements
 
 - Windows 11, or Windows 10 version 1903 or later, 64-bit. The app uses .NET Framework 4.8, which is part of Windows.
+  Tested on Windows 11; Windows 10 should work but is untested.
 - To build it yourself: the [.NET SDK](https://dotnet.microsoft.com/download), version 8 or later.
 - Administrator rights for per-connection speeds and for changing policies. The app starts unelevated and
   offers **Restart as administrator**.
@@ -58,6 +60,16 @@ elevated prompt:
 
 ```powershell
 .\bin\Release\net48\NetQosManager.exe --selftest .\selftest-report.txt
+```
+
+### Tests
+
+Checks the lists, the dialogs, the main window and the requests sent to PowerShell, in under a minute. It uses
+invisible windows and never creates, changes or deletes a policy. Copying is tested with the real clipboard, and
+its text is put back afterwards. Run it from an elevated prompt too: that also covers traffic capture.
+
+```powershell
+dotnet run --project tests
 ```
 
 ## How it works

@@ -60,7 +60,8 @@ internal readonly record struct ConnSnapshot(ConnKey Key, long Sent, long Recv, 
 internal sealed unsafe class NetworkMonitor : IDisposable
 {
     public static readonly Guid ProviderGuid = new("7dd42a49-5329-4832-8dfd-43d979153a88");
-    public const string SessionName = "NetQosManager-KernelNetwork";
+    /// <summary>Starting a session ends an older one with the same name, so the tests use their own.</summary>
+    public static string SessionName { get; set; } = "NetQosManager-KernelNetwork";
 
     private sealed class Counters { public long Sent, Recv, LastSeen; }
 

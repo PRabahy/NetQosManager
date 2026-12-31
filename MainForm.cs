@@ -1,13 +1,17 @@
 using System.Diagnostics;
+using Microsoft.Win32;
 
 namespace NetQosManager;
 
 internal sealed class MainForm : Form
 {
     private NetworkMonitor? _monitor;
-    private const int RefreshMs = 1000;
+    private static readonly int[] RefreshChoices = { 1, 2, 5 }; // seconds
     private const int HiddenRefreshMs = 10_000; // nobody is looking: only keep the counters current
-    private readonly System.Windows.Forms.Timer _timer = new() { Interval = RefreshMs };
+    private const int CoveredCheckMs = 1000;
+    private const string SettingsKey = @"HKEY_CURRENT_USER\Software\NetQosManager", RefreshSetting = "RefreshSeconds";
+    private int _refreshMs = 1000;
+    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
     private bool _minimized;
     private bool _covered;     // completely behind other windows, or on another virtual desktop
     private long _sampledAt;
@@ -17,7 +21,8 @@ internal sealed class MainForm : Form
     private readonly CheckBox _groupByProcess = new() { Text = "Group by process", AutoSize = true, Margin = new Padding(3, 7, 12, 3) };
     private readonly CheckBox _hideIdle = new() { Text = "Hide idle (10 s)", AutoSize = true, Checked = true, Margin = new Padding(3, 7, 12, 3) };
     private readonly Button _throttle = new() { Text = "Throttle selected…", AutoSize = true };
-    private readonly Label _totals = new() { AutoSize = true, Margin = new Padding(16, 7, 3, 3) };
+    private readonly ComboBox _refreshRate = new() { DropDownStyle = ComboBoxStyle.DropDownList, Width = 60, Margin = new Padding(3, 4, 3, 3) };
+    private readonly Label _totals = new() { Margin = new Padding(16, 7, 3, 3) };
     private readonly Button _delete = new() { Text = "Delete selected", AutoSize = true };
     private readonly Button _deleteAll = new() { Text = "Delete all…", AutoSize = true };
     private readonly Button _refresh = new() { Text = "Refresh policies", AutoSize = true };
@@ -91,7 +96,10 @@ internal sealed class MainForm : Form
         _policies.ListViewItemSorter = Comparer<ListViewItem>.Create(ComparePolicyItems);
 
         var toolbar = new FlowLayoutPanel { Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(6, 4, 6, 4), WrapContents = false };
-        toolbar.Controls.AddRange(new Control[] { _groupByProcess, _hideIdle, _throttle, _totals });
+        var refreshLabel = new Label { Text = "Update every", AutoSize = true, Margin = new Padding(16, 7, 0, 3) };
+        toolbar.Controls.AddRange(new Control[] { _groupByProcess, _hideIdle, _throttle, refreshLabel, _refreshRate, _totals });
+        // A fixed size: with AutoSize, every change of the text would lay out the whole toolbar again.
+        _totals.Size = TextRenderer.MeasureText("Adapters  ↑ 8888.8 Mbps    ↓ 8888.8 Mbps", Font);
 
         _split.Panel1.Controls.Add(_traffic);
         var policyButtons = new FlowLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, Padding = new Padding(2) };
@@ -122,6 +130,17 @@ internal sealed class MainForm : Form
 
         _traffic.ContextMenuStrip = BuildTrafficMenu();
         _policies.ContextMenuStrip = BuildPolicyMenu();
+
+        int savedSeconds = Registry.GetValue(SettingsKey, RefreshSetting, null) is int saved ? saved : 1;
+        foreach (int seconds in RefreshChoices) _refreshRate.Items.Add($"{seconds} s");
+        _refreshRate.SelectedIndexChanged += (_, _) =>
+        {
+            _refreshMs = RefreshChoices[_refreshRate.SelectedIndex] * 1000;
+            SetTimerPace();
+        };
+        _refreshRate.SelectedIndex = Math.Max(0, Array.IndexOf(RefreshChoices, savedSeconds));
+        _refreshRate.SelectionChangeCommitted += (_, _) => // only when the user picks one
+            Registry.SetValue(SettingsKey, RefreshSetting, RefreshChoices[_refreshRate.SelectedIndex]);
 
         _timer.Tick += (_, _) => OnTick();
         _throttle.Click += async (_, _) => await ThrottleAsync(SelectedTrafficRow(), ThrottleFocus.Auto);
@@ -223,14 +242,18 @@ internal sealed class MainForm : Form
         bool minimized = WindowState == FormWindowState.Minimized;
         if (minimized == _minimized) return;
         _minimized = minimized;
-        _timer.Interval = minimized ? HiddenRefreshMs : RefreshMs;
+        SetTimerPace();
         if (!minimized && _timer.Enabled) BeginInvoke(OnTick); // catch up right away, once the window is laid out
     }
 
+    private void SetTimerPace() =>
+        _timer.Interval = _minimized ? HiddenRefreshMs : _covered ? CoveredCheckMs : _refreshMs;
+
     private void OnTick()
     {
-        // While covered, the timer keeps its pace to notice within a second when the window shows again.
+        // While covered, the timer ticks every second to notice quickly when the window shows again.
         _covered = !_minimized && WindowCover.IsHidden(Handle);
+        SetTimerPace();
         if (_covered && Clock.Now - _sampledAt < HiddenRefreshMs) return;
         _sampledAt = Clock.Now;
 
@@ -561,8 +584,10 @@ internal sealed class MainForm : Form
             bool kernel = row.Pid is 0 or 4;
             bool grouped = _groupByProcess.Checked;
 
-            throttleApp.Text = kernel ? "Throttle this application… (not possible for System traffic)" : $"Throttle {row.Process}.exe…";
-            throttleApp.Enabled = admin && !kernel;
+            throttleApp.Text = kernel ? "Throttle this application… (not possible for System traffic)"
+                : row.HasProgram ? $"Throttle {row.Process}.exe…"
+                : "Throttle this application… (it has exited)";
+            throttleApp.Enabled = admin && row.HasProgram;
             throttlePort.Text = row.RemotePort > 0 ? $"Throttle all {row.Proto} uploads to port {row.RemotePort}…" : "Throttle this port… (several ports)";
             throttlePort.Enabled = admin && row.RemotePort > 0 && row.Proto is "TCP" or "UDP";
 

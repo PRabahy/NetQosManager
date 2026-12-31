@@ -27,6 +27,9 @@ internal sealed class TrafficRow
     public long Recv;
     public long LastSeen;
     public long RefreshId; // last refresh that included this row
+
+    /// <summary>True when there is a program name that a limit can match.</summary>
+    public bool HasProgram => Pid is not (0 or 4) && !Process.StartsWith(ProcessNames.Exited, StringComparison.Ordinal);
 }
 
 internal static class Fmt
@@ -113,31 +116,34 @@ internal sealed class SortState
 
 internal static class ProcessNames
 {
-    private static readonly Dictionary<int, string> Cache = new();
-    private static long _clearedAt = Clock.Now;
+    public const string Exited = "(exited";
+    private const int MaxAgeMs = 60_000; // Windows reuses process IDs, so names are read again now and then
 
+    private static readonly Dictionary<int, string> Names = new();
+    private static long _readAt;
+
+    /// <summary>The program's name. A program that has exited keeps the last name it was seen with.</summary>
     public static string Get(int pid)
     {
         if (pid == 0) return "Idle / kernel";
         if (pid == 4) return "System";
-        if (Clock.Now - _clearedAt > 60_000)
-        {
-            Cache.Clear();
-            _clearedAt = Clock.Now;
-        }
-        if (Cache.TryGetValue(pid, out var name)) return name;
+        if (Clock.Now - _readAt > MaxAgeMs || !Names.ContainsKey(pid)) ReadAll();
+        if (!Names.TryGetValue(pid, out var name)) Names[pid] = name = $"{Exited} {pid})"; // gone before it was ever seen
+        return name;
+    }
 
-        // One lookup costs as much as listing every process, so read all names at once.
+    /// <summary>Reads every name at once, because looking up a single one takes just as long.</summary>
+    private static void ReadAll()
+    {
+        _readAt = Clock.Now;
         foreach (var p in Process.GetProcesses())
         {
             using (p)
             {
-                try { Cache[p.Id] = p.ProcessName; }
+                try { Names[p.Id] = p.ProcessName; }
                 catch (InvalidOperationException) { } // just exited
             }
         }
-        if (!Cache.TryGetValue(pid, out name)) Cache[pid] = name = $"(exited {pid})";
-        return name;
     }
 }
 
