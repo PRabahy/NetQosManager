@@ -26,6 +26,7 @@ internal sealed class TrafficRow
     public long Sent;
     public long Recv;
     public long LastSeen;
+    public long RefreshId; // last refresh that included this row
 }
 
 internal static class Fmt
@@ -167,7 +168,7 @@ internal static class Admin
     }
 }
 
-internal sealed class DoubleBufferedListView : ListView
+internal class DoubleBufferedListView : ListView
 {
     public DoubleBufferedListView()
     {

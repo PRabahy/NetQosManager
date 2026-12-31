@@ -4,7 +4,17 @@ using System.Runtime.InteropServices;
 
 namespace NetQosManager;
 
-internal sealed record TableEntry(int Pid, string Proto, IPAddress LocalIp, int LocalPort, IPAddress? RemoteIp, int RemotePort, string State);
+/// <summary>One row of the TCP or UDP table. Kept as raw numbers; addresses are only built when asked for.</summary>
+internal readonly record struct TableEntry(ConnKey Conn, uint LocalScope, uint RemoteScope, string State)
+{
+    public int Pid => Conn.Pid;
+    public bool IsTcp => Conn.Proto == 6;
+    public string Proto => IsTcp ? "TCP" : "UDP";
+    public IPAddress LocalIp => ConnKey.ToIp(Conn.V6, Conn.L0, Conn.L1, LocalScope);
+    public int LocalPort => NetworkMonitor.Swap(Conn.LPortRaw);
+    public IPAddress? RemoteIp => IsTcp ? ConnKey.ToIp(Conn.V6, Conn.R0, Conn.R1, RemoteScope) : null;
+    public int RemotePort => NetworkMonitor.Swap(Conn.RPortRaw);
+}
 
 /// <summary>
 /// Reads the TCP/UDP connection tables with owning process IDs (GetExtendedTcpTable / GetExtendedUdpTable).
@@ -29,6 +39,8 @@ internal static unsafe class ConnectionTable
         "Close wait", "Closing", "Last ACK", "Time wait", "Delete TCB",
     };
 
+    private static byte[] _buffer = new byte[32 * 1024]; // grows as needed; only used on the UI thread
+
     public static List<TableEntry> Read()
     {
         var list = new List<TableEntry>();
@@ -39,44 +51,30 @@ internal static unsafe class ConnectionTable
         return list;
     }
 
-    private static int Port(uint raw) => (int)(((raw & 0xFF) << 8) | ((raw >> 8) & 0xFF));
-
-    private static IPAddress V4(uint addr) => new(BitConverter.GetBytes(addr));
-
-    private static IPAddress V6(byte* p, uint scope)
+    /// <summary>Replaces the contents of a list with the TCP entries only.</summary>
+    public static void ReadTcp(List<TableEntry> list)
     {
-        var bytes = new ReadOnlySpan<byte>(p, 16).ToArray();
-        return new IPAddress(bytes, scope);
+        list.Clear();
+        Fill(true, AF_INET, list);
+        Fill(true, AF_INET6, list);
     }
 
     private static string State(uint s) => s < TcpStates.Length ? TcpStates[s] : s.ToString();
 
     private static void Fill(bool tcp, int af, List<TableEntry> list)
     {
-        int size = 0;
-        uint err = tcp
-            ? GetExtendedTcpTable(IntPtr.Zero, ref size, false, af, TCP_TABLE_OWNER_PID_ALL, 0)
-            : GetExtendedUdpTable(IntPtr.Zero, ref size, false, af, UDP_TABLE_OWNER_PID, 0);
-        if (err != ERROR_INSUFFICIENT_BUFFER && err != 0) return;
-
-        for (int attempt = 0; attempt < 3; attempt++)
+        for (int attempt = 0; attempt < 4; attempt++)
         {
-            size += 4096; // the table can grow between calls
-            IntPtr buf = Marshal.AllocHGlobal(size);
-            try
+            int size = _buffer.Length;
+            fixed (byte* buf = _buffer)
             {
-                err = tcp
-                    ? GetExtendedTcpTable(buf, ref size, false, af, TCP_TABLE_OWNER_PID_ALL, 0)
-                    : GetExtendedUdpTable(buf, ref size, false, af, UDP_TABLE_OWNER_PID, 0);
-                if (err == ERROR_INSUFFICIENT_BUFFER) continue;
-                if (err != 0) return;
-                Parse(tcp, af, (byte*)buf, list);
-                return;
+                uint err = tcp
+                    ? GetExtendedTcpTable((IntPtr)buf, ref size, false, af, TCP_TABLE_OWNER_PID_ALL, 0)
+                    : GetExtendedUdpTable((IntPtr)buf, ref size, false, af, UDP_TABLE_OWNER_PID, 0);
+                if (err == 0) Parse(tcp, af, buf, list);
+                if (err != ERROR_INSUFFICIENT_BUFFER) return;
             }
-            finally
-            {
-                Marshal.FreeHGlobal(buf);
-            }
+            _buffer = new byte[size + 4096]; // the table can grow between calls
         }
     }
 
@@ -90,31 +88,33 @@ internal static unsafe class ConnectionTable
             {
                 // MIB_TCPROW_OWNER_PID: state, localAddr, localPort, remoteAddr, remotePort, pid
                 uint* r = (uint*)row;
-                list.Add(new TableEntry((int)r[5], "TCP", V4(r[1]), Port(r[2]), V4(r[3]), Port(r[4]), State(r[0])));
+                list.Add(new TableEntry(new ConnKey((int)r[5], 6, false, r[1], 0, (ushort)r[2], r[3], 0, (ushort)r[4]), 0, 0, State(r[0])));
                 row += 24;
             }
             else if (tcp)
             {
                 // MIB_TCP6ROW_OWNER_PID: localAddr[16], localScope, localPort, remoteAddr[16], remoteScope, remotePort, state, pid
+                ulong* local = (ulong*)row, remote = (ulong*)(row + 24);
                 uint localScope = *(uint*)(row + 16), localPort = *(uint*)(row + 20);
                 uint remoteScope = *(uint*)(row + 40), remotePort = *(uint*)(row + 44);
                 uint state = *(uint*)(row + 48), pid = *(uint*)(row + 52);
-                list.Add(new TableEntry((int)pid, "TCP", V6(row, localScope), Port(localPort),
-                    V6(row + 24, remoteScope), Port(remotePort), State(state)));
+                list.Add(new TableEntry(new ConnKey((int)pid, 6, true, local[0], local[1], (ushort)localPort,
+                    remote[0], remote[1], (ushort)remotePort), localScope, remoteScope, State(state)));
                 row += 56;
             }
             else if (af == AF_INET)
             {
                 // MIB_UDPROW_OWNER_PID: localAddr, localPort, pid
                 uint* r = (uint*)row;
-                list.Add(new TableEntry((int)r[2], "UDP", V4(r[0]), Port(r[1]), null, 0, ""));
+                list.Add(new TableEntry(new ConnKey((int)r[2], 17, false, r[0], 0, (ushort)r[1], 0, 0, 0), 0, 0, ""));
                 row += 12;
             }
             else
             {
                 // MIB_UDP6ROW_OWNER_PID: localAddr[16], localScope, localPort, pid
+                ulong* local = (ulong*)row;
                 uint scope = *(uint*)(row + 16), port = *(uint*)(row + 20), pid = *(uint*)(row + 24);
-                list.Add(new TableEntry((int)pid, "UDP", V6(row, scope), Port(port), null, 0, ""));
+                list.Add(new TableEntry(new ConnKey((int)pid, 17, true, local[0], local[1], (ushort)port, 0, 0, 0), scope, 0, ""));
                 row += 28;
             }
         }
@@ -124,20 +124,28 @@ internal static unsafe class ConnectionTable
 /// <summary>Total upload/download speed of all active physical adapters (no admin needed).</summary>
 internal sealed class AdapterCounter
 {
-    private long _sent = -1, _recv, _tick;
+    private List<NetworkInterface> _adapters = new();
+    private long _refreshedAt;
+    private int _version = -1; // stale until the first refresh
+
+    private Dictionary<string, (long Sent, long Recv)> _last = new();
+    private long _tick;
 
     public (double Up, double Down) Sample()
     {
+        if (NetworkWatch.IsStale(_version, _refreshedAt)) Refresh();
+
         long sent = 0, recv = 0;
-        foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+        var current = new Dictionary<string, (long, long)>(_adapters.Count);
+        foreach (var ni in _adapters)
         {
-            if (ni.OperationalStatus != OperationalStatus.Up) continue;
-            if (ni.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel) continue;
             try
             {
                 var s = ni.GetIPStatistics();
-                sent += s.BytesSent;
-                recv += s.BytesReceived;
+                current[ni.Id] = (s.BytesSent, s.BytesReceived);
+                if (!_last.TryGetValue(ni.Id, out var p)) continue; // new adapter: its history isn't current traffic
+                sent += Math.Max(0, s.BytesSent - p.Sent);
+                recv += Math.Max(0, s.BytesReceived - p.Recv);
             }
             catch (NetworkInformationException)
             {
@@ -145,15 +153,19 @@ internal sealed class AdapterCounter
         }
 
         long now = Environment.TickCount64;
-        (double, double) result = (0, 0);
-        if (_sent >= 0 && now > _tick)
-        {
-            double secs = (now - _tick) / 1000.0;
-            result = (Math.Max(0, (sent - _sent) / secs), Math.Max(0, (recv - _recv) / secs));
-        }
-        _sent = sent;
-        _recv = recv;
+        double secs = (now - _tick) / 1000.0;
+        _last = current;
         _tick = now;
-        return result;
+        return secs > 0 ? (sent / secs, recv / secs) : (0, 0);
+    }
+
+    private void Refresh()
+    {
+        _version = NetworkWatch.Version;
+        _refreshedAt = Environment.TickCount64;
+        _adapters = NetworkInterface.GetAllNetworkInterfaces()
+            .Where(ni => ni.OperationalStatus == OperationalStatus.Up &&
+                         ni.NetworkInterfaceType is not (NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel))
+            .ToList();
     }
 }

@@ -5,9 +5,12 @@ namespace NetQosManager;
 internal sealed class MainForm : Form
 {
     private NetworkMonitor? _monitor;
-    private readonly System.Windows.Forms.Timer _timer = new() { Interval = 1000 };
+    private const int RefreshMs = 1000;
+    private const int MinimizedRefreshMs = 10_000; // nobody is looking: only keep the counters current
+    private readonly System.Windows.Forms.Timer _timer = new() { Interval = RefreshMs };
+    private bool _minimized;
 
-    private readonly ListView _traffic = new DoubleBufferedListView { MultiSelect = false };
+    private readonly TrafficListView _traffic = new();
     private readonly ListView _policies = new DoubleBufferedListView { MultiSelect = true, ShowItemToolTips = true };
     private readonly CheckBox _groupByProcess = new() { Text = "Group by process", AutoSize = true, Margin = new Padding(3, 7, 12, 3) };
     private readonly CheckBox _hideIdle = new() { Text = "Hide idle (10 s)", AutoSize = true, Checked = true, Margin = new Padding(3, 7, 12, 3) };
@@ -22,7 +25,13 @@ internal sealed class MainForm : Form
     private readonly ToolStripStatusLabel _status = new() { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
     private readonly SplitContainer _split = new() { Dock = DockStyle.Fill, Orientation = Orientation.Horizontal };
 
-    private readonly Dictionary<ConnKey, (long Sent, long Recv)> _prev = new();
+    // Rows live as long as their connection, so names and addresses are formatted once, not every second.
+    private readonly Dictionary<(ConnKey Conn, uint LocalScope, uint RemoteScope), TrafficRow> _rowCache = new();
+    private readonly List<ConnSnapshot> _snapshot = new();
+    private readonly List<TableEntry> _tcpTable = new();
+    private readonly Dictionary<ConnKey, string> _tcpStates = new();
+    private bool _portsInHostOrder;
+    private long _refreshId;
     private long _prevTick;
     private List<TrafficRow> _connRows = new();
     private List<QosPolicy> _policyList = new();
@@ -148,6 +157,7 @@ internal sealed class MainForm : Form
             if (Admin.RestartElevated()) Close();
         };
 
+        Resize += (_, _) => OnResized();
         Load += async (_, _) => await OnLoadAsync();
         FormClosed += (_, _) =>
         {
@@ -201,8 +211,16 @@ internal sealed class MainForm : Form
 
     // ---------------------------------------------------------------- traffic
 
-    private TrafficRow? SelectedTrafficRow() =>
-        _traffic.SelectedItems.Count > 0 ? _traffic.SelectedItems[0].Tag as TrafficRow : null;
+    private TrafficRow? SelectedTrafficRow() => _traffic.SelectedRow;
+
+    private void OnResized()
+    {
+        bool minimized = WindowState == FormWindowState.Minimized;
+        if (minimized == _minimized) return;
+        _minimized = minimized;
+        _timer.Interval = minimized ? MinimizedRefreshMs : RefreshMs;
+        if (!minimized && _timer.Enabled) BeginInvoke(OnTick); // catch up right away, once the window is laid out
+    }
 
     private void OnTick()
     {
@@ -216,6 +234,7 @@ internal sealed class MainForm : Form
             ShowBanner($"Per-connection speeds stopped (ProcessTrace status {_monitor.ProcessTraceStatus}). Showing connections and total speed only.", false);
             _monitor.Dispose();
             _monitor = null;
+            _rowCache.Clear();
             _hideIdle.Text = "Hide listening / closed";
             return;
         }
@@ -225,68 +244,96 @@ internal sealed class MainForm : Form
         _prevTick = now;
         _monitor.DetectPortOrder();
 
-        var snap = _monitor.Snapshot();
-        var rows = new List<TrafficRow>(snap.Count);
-        var seen = new Dictionary<ConnKey, (long, long)>(snap.Count);
-        foreach (var s in snap)
+        if (_portsInHostOrder != _monitor.PortsInHostOrder)
         {
-            _prev.TryGetValue(s.Key, out var p);
-            seen[s.Key] = (s.Sent, s.Recv);
-            var k = s.Key;
-            var localIp = k.LocalAddress;
-            var remoteIp = k.RemoteAddress;
-            int localPort = _monitor.Port(k.LPortRaw);
-            int remotePort = _monitor.Port(k.RPortRaw);
-            string proto = k.Proto == 6 ? "TCP" : "UDP";
-            string local = Fmt.Endpoint(localIp, localPort);
-            string remote = Fmt.Endpoint(remoteIp, remotePort);
-            rows.Add(new TrafficRow
+            _portsInHostOrder = _monitor.PortsInHostOrder;
+            foreach (var (k, r) in _rowCache) SetEndpoints(r, k.Conn);
+        }
+
+        _monitor.Snapshot(_snapshot);
+        _refreshId++;
+        var rows = new List<TrafficRow>(_snapshot.Count);
+        foreach (var s in _snapshot)
+        {
+            var id = (s.Key, 0u, 0u);
+            if (!_rowCache.TryGetValue(id, out var r))
             {
-                Key = $"{k.Pid}|{proto}|{local}|{remote}",
-                Pid = k.Pid,
-                Process = ProcessNames.Get(k.Pid),
-                Proto = proto,
-                Local = local,
-                Remote = remote,
-                LocalIp = localIp,
-                LocalPort = localPort,
-                RemoteIp = remoteIp,
-                RemotePort = remotePort,
-                UpBytesPerSec = Math.Max(0, (s.Sent - p.Sent) / secs),
-                DownBytesPerSec = Math.Max(0, (s.Recv - p.Recv) / secs),
-                Sent = s.Sent,
-                Recv = s.Recv,
-                LastSeen = s.LastSeen,
-            });
+                r = new TrafficRow { Pid = s.Key.Pid, Proto = s.Key.Proto == 6 ? "TCP" : "UDP" };
+                SetEndpoints(r, s.Key);
+                _rowCache[id] = r;
+            }
+            r.Process = ProcessNames.Get(r.Pid);
+            r.UpBytesPerSec = Math.Max(0, (s.Sent - r.Sent) / secs);
+            r.DownBytesPerSec = Math.Max(0, (s.Recv - r.Recv) / secs);
+            r.Sent = s.Sent;
+            r.Recv = s.Recv;
+            r.LastSeen = s.LastSeen;
+            r.RefreshId = _refreshId;
+            rows.Add(r);
         }
-        _prev.Clear();
-        foreach (var kv in seen) _prev[kv.Key] = kv.Value;
+        ForgetOldRows(rows.Count);
         _monitor.Prune(120_000);
-
-        // Add TCP state from the connection table.
-        try
-        {
-            var states = new Dictionary<string, string>();
-            foreach (var t in ConnectionTable.Read())
-                if (t.RemoteIp != null)
-                    states[$"{t.Pid}|{t.Proto}|{Fmt.Endpoint(t.LocalIp, t.LocalPort)}|{Fmt.Endpoint(t.RemoteIp, t.RemotePort)}"] = t.State;
-            foreach (var r in rows)
-                if (states.TryGetValue(r.Key, out var st)) r.State = st;
-        }
-        catch (Exception)
-        {
-            // state is cosmetic
-        }
-
         _connRows = rows;
+        if (_minimized) return;
+
+        UpdateTcpStates();
         _totals.Text = $"Total  ↑ {Fmt.Rate(rows.Sum(r => r.UpBytesPerSec)),-12}  ↓ {Fmt.Rate(rows.Sum(r => r.DownBytesPerSec))}";
         if (!_menuOpen) RenderTraffic(); // don't reshuffle rows under an open right-click menu
         UpdatePolicyRates();
     }
 
+    private void SetEndpoints(TrafficRow r, ConnKey k)
+    {
+        r.LocalIp = k.LocalAddress;
+        r.LocalPort = _monitor!.Port(k.LPortRaw);
+        r.RemoteIp = k.RemoteAddress;
+        r.RemotePort = _monitor.Port(k.RPortRaw);
+        r.Local = Fmt.Endpoint(r.LocalIp, r.LocalPort);
+        r.Remote = Fmt.Endpoint(r.RemoteIp, r.RemotePort);
+        r.Key = $"{r.Pid}|{r.Proto}|{r.Local}|{r.Remote}";
+    }
+
+    /// <summary>Drops cached rows that the current refresh didn't touch.</summary>
+    private void ForgetOldRows(int currentCount)
+    {
+        if (_rowCache.Count == currentCount) return;
+        foreach (var (k, r) in _rowCache)
+            if (r.RefreshId != _refreshId) _rowCache.Remove(k);
+    }
+
+    /// <summary>Fills in TCP state from the connection table.</summary>
+    private void UpdateTcpStates()
+    {
+        try
+        {
+            ConnectionTable.ReadTcp(_tcpTable);
+        }
+        catch (Exception)
+        {
+            return; // state is cosmetic
+        }
+
+        _tcpStates.Clear();
+        foreach (var t in _tcpTable) _tcpStates[t.Conn] = t.State;
+        foreach (var (k, r) in _rowCache)
+        {
+            // The table always has ports in network order; the trace may not.
+            var c = k.Conn;
+            if (_portsInHostOrder)
+                c = new ConnKey(c.Pid, c.Proto, c.V6, c.L0, c.L1, NetworkMonitor.Swap(c.LPortRaw), c.R0, c.R1, NetworkMonitor.Swap(c.RPortRaw));
+            r.State = _tcpStates.GetValueOrDefault(c, "");
+        }
+    }
+
     /// <summary>No admin: list connections from the TCP/UDP tables, total speed from the adapters.</summary>
     private void OnTickLimited()
     {
+        if (_minimized)
+        {
+            _adapters.Sample(); // so the speed shown after restoring covers seconds, not the whole time minimized
+            return;
+        }
+
         long now = Environment.TickCount64;
         List<TableEntry> table;
         try
@@ -299,30 +346,39 @@ internal sealed class MainForm : Form
             return;
         }
 
+        _refreshId++;
         var rows = new List<TrafficRow>(table.Count);
-        var keys = new HashSet<string>();
         foreach (var t in table)
         {
-            string local = Fmt.Endpoint(t.LocalIp, t.LocalPort);
-            string remote = t.RemoteIp == null ? "*:*" : Fmt.Endpoint(t.RemoteIp, t.RemotePort);
-            string key = $"{t.Pid}|{t.Proto}|{local}|{remote}";
-            if (!keys.Add(key)) continue;
-            rows.Add(new TrafficRow
+            var id = (t.Conn, t.LocalScope, t.RemoteScope);
+            if (!_rowCache.TryGetValue(id, out var r))
             {
-                Key = key,
-                Pid = t.Pid,
-                Process = ProcessNames.Get(t.Pid),
-                Proto = t.Proto,
-                Local = local,
-                Remote = remote,
-                LocalIp = t.LocalIp,
-                LocalPort = t.LocalPort,
-                RemoteIp = t.RemoteIp,
-                RemotePort = t.RemotePort,
-                State = t.Proto == "UDP" ? "Open" : t.State,
-                LastSeen = now,
-            });
+                var localIp = t.LocalIp;
+                var remoteIp = t.RemoteIp;
+                string local = Fmt.Endpoint(localIp, t.LocalPort);
+                string remote = remoteIp == null ? "*:*" : Fmt.Endpoint(remoteIp, t.RemotePort);
+                r = new TrafficRow
+                {
+                    Key = $"{t.Pid}|{t.Proto}|{local}|{remote}",
+                    Pid = t.Pid,
+                    Proto = t.Proto,
+                    Local = local,
+                    Remote = remote,
+                    LocalIp = localIp,
+                    LocalPort = t.LocalPort,
+                    RemoteIp = remoteIp,
+                    RemotePort = t.RemotePort,
+                };
+                _rowCache[id] = r;
+            }
+            else if (r.RefreshId == _refreshId) continue; // listed twice
+            r.Process = ProcessNames.Get(t.Pid);
+            r.State = t.IsTcp ? t.State : "Open";
+            r.LastSeen = now;
+            r.RefreshId = _refreshId;
+            rows.Add(r);
         }
+        ForgetOldRows(rows.Count);
         _connRows = rows;
 
         var (up, down) = _adapters.Sample();
@@ -364,14 +420,6 @@ internal sealed class MainForm : Form
         return c != 0 ? c : string.CompareOrdinal(a.Key, b.Key); // stable order, no jitter between refreshes
     }
 
-    private static ListViewItem MakeItem(TrafficRow r, int image, int indent, bool showProcess) =>
-        new(new[]
-        {
-            showProcess ? r.Process : "", showProcess ? r.Pid.ToString() : "", r.Proto, r.Local, r.Remote,
-            Fmt.Rate(r.UpBytesPerSec), Fmt.Rate(r.DownBytesPerSec), Fmt.Bytes(r.Sent), Fmt.Bytes(r.Recv), r.State,
-        }, image)
-        { Name = r.Key, Tag = r, IndentCount = indent };
-
     private void ToggleGroup(int pid)
     {
         if (!_expanded.Remove(pid)) _expanded.Add(pid);
@@ -394,7 +442,7 @@ internal sealed class MainForm : Form
         var connList = conns.ToList();
         connList.Sort(CompareTraffic);
 
-        var items = new List<ListViewItem>(connList.Count);
+        var items = new List<DisplayRow>(connList.Count);
         if (_groupByProcess.Checked)
         {
             // Tree: one row per process, its connections indented underneath when expanded.
@@ -404,34 +452,18 @@ internal sealed class MainForm : Form
             foreach (var p in parents)
             {
                 bool open = _expanded.Contains(p.Pid);
-                items.Add(MakeItem(p, open ? ImgExpanded : ImgCollapsed, 0, true));
+                items.Add(new DisplayRow(p, open ? ImgExpanded : ImgCollapsed, 0, true));
                 if (open)
                     foreach (var c in byPid[p.Pid])
-                        items.Add(MakeItem(c, ImgBlank, 1, false));
+                        items.Add(new DisplayRow(c, ImgBlank, 1, false));
             }
         }
         else
         {
-            foreach (var r in connList) items.Add(MakeItem(r, ImgBlank, 0, true));
+            foreach (var r in connList) items.Add(new DisplayRow(r, ImgBlank, 0, true));
         }
 
-        string? selected = _traffic.SelectedItems.Count > 0 ? _traffic.SelectedItems[0].Name : null;
-        string? top = _traffic.TopItem?.Name;
-
-        _traffic.BeginUpdate();
-        _traffic.Items.Clear();
-        _traffic.Items.AddRange(items.ToArray());
-        if (selected != null && _traffic.Items.ContainsKey(selected))
-        {
-            var it = _traffic.Items[selected]!;
-            it.Selected = true;
-            it.Focused = true;
-        }
-        if (top != null && _traffic.Items.ContainsKey(top))
-        {
-            try { _traffic.TopItem = _traffic.Items[top]; } catch (InvalidOperationException) { }
-        }
-        _traffic.EndUpdate();
+        _traffic.SetRows(items);
     }
 
     private static IEnumerable<TrafficRow> GroupByProcess(IEnumerable<TrafficRow> rows) =>
@@ -469,18 +501,17 @@ internal sealed class MainForm : Form
         else if (!r.IsGroup && e.KeyCode == Keys.Left && _groupByProcess.Checked)
         {
             // Jump from a connection up to its process row.
-            var parent = _traffic.Items["P|" + r.Pid];
-            if (parent != null)
+            int parent = _traffic.IndexOfKey("P|" + r.Pid);
+            if (parent >= 0)
             {
-                _traffic.SelectedItems.Clear();
-                parent.Selected = parent.Focused = true;
-                parent.EnsureVisible();
+                _traffic.SelectRow(parent);
+                _traffic.EnsureVisible(parent);
                 e.Handled = true;
             }
         }
         else if (e.Control && e.KeyCode == Keys.C)
         {
-            CopyToClipboard(RowText(_traffic.SelectedItems[0]));
+            CopyToClipboard(RowText(_traffic.SelectedRowItem!));
             e.Handled = true;
         }
     }
@@ -539,7 +570,7 @@ internal sealed class MainForm : Form
         expand.Click += (_, _) => { if (row != null) ToggleGroup(row.Pid); };
         expandAll.Click += (_, _) => SetAllExpanded(true);
         collapseAll.Click += (_, _) => SetAllExpanded(false);
-        copyRow.Click += (_, _) => { if (_traffic.SelectedItems.Count > 0) CopyToClipboard(RowText(_traffic.SelectedItems[0])); };
+        copyRow.Click += (_, _) => { if (_traffic.SelectedRowItem is { } item) CopyToClipboard(RowText(item)); };
         copyRemote.Click += (_, _) => { if (row?.RemoteIp != null) CopyToClipboard(row.RemotePort > 0 ? row.Remote : row.RemoteIp.ToString()); };
         copyProcess.Click += (_, _) => { if (row != null) CopyToClipboard(row.Process); };
         openLocation.Click += (_, _) => { if (row != null) OpenFileLocation(row.Pid); };
@@ -702,7 +733,7 @@ internal sealed class MainForm : Form
         foreach (ListViewItem item in _policies.Items)
         {
             if (item.Tag is not QosPolicy p || !p.Evaluable) continue;
-            double up = _connRows.Where(p.Matches).Sum(r => r.UpBytesPerSec);
+            double up = _connRows.Where(r => r.UpBytesPerSec > 0 && p.Matches(r)).Sum(r => r.UpBytesPerSec);
             _policyRates[p.Name] = up;
             string text = _monitor == null ? "" : up > 0 ? Fmt.Rate(up) : "idle";
             if (item.SubItems[PCurrent].Text != text) item.SubItems[PCurrent].Text = text;

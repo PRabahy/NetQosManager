@@ -38,13 +38,13 @@ internal readonly struct ConnKey : IEquatable<ConnKey>
     public IPAddress LocalAddress => ToIp(V6, L0, L1);
     public IPAddress RemoteAddress => ToIp(V6, R0, R1);
 
-    public static IPAddress ToIp(bool v6, ulong a0, ulong a1)
+    public static IPAddress ToIp(bool v6, ulong a0, ulong a1, uint scope = 0)
     {
         if (!v6) return new IPAddress(BitConverter.GetBytes((uint)a0));
         var b = new byte[16];
         BitConverter.TryWriteBytes(b.AsSpan(0, 8), a0);
         BitConverter.TryWriteBytes(b.AsSpan(8, 8), a1);
-        return new IPAddress(b);
+        return new IPAddress(b, scope);
     }
 }
 
@@ -67,6 +67,7 @@ internal sealed unsafe class NetworkMonitor : IDisposable
 
     private volatile HashSet<(bool, ulong, ulong)> _localAddresses = new();
     private long _localRefreshedAt;
+    private int _localVersion;
 
     // Port byte order: -1 unknown (assume network order), 0 = host order, 1 = network order (swap).
     private volatile int _portMode = -1;
@@ -244,6 +245,9 @@ internal sealed unsafe class NetworkMonitor : IDisposable
 
     public static ushort Swap(ushort p) => (ushort)((p >> 8) | (p << 8));
 
+    /// <summary>True once ports are known to be logged in host order rather than network order.</summary>
+    public bool PortsInHostOrder => _portMode == 0;
+
     /// <summary>Converts a logged port to a real port number.</summary>
     public int Port(ushort raw) => _portMode == 0 ? raw : Swap(raw);
 
@@ -278,6 +282,7 @@ internal sealed unsafe class NetworkMonitor : IDisposable
 
     public void RefreshLocalAddresses()
     {
+        _localVersion = NetworkWatch.Version;
         var set = new HashSet<(bool, ulong, ulong)>();
         try
         {
@@ -304,13 +309,20 @@ internal sealed unsafe class NetworkMonitor : IDisposable
 
     public List<ConnSnapshot> Snapshot()
     {
-        if (Environment.TickCount64 - _localRefreshedAt > 30_000) RefreshLocalAddresses();
+        var list = new List<ConnSnapshot>();
+        Snapshot(list);
+        return list;
+    }
+
+    /// <summary>Replaces the contents of a list the caller keeps, to avoid a large allocation every second.</summary>
+    public void Snapshot(List<ConnSnapshot> list)
+    {
+        if (NetworkWatch.IsStale(_localVersion, _localRefreshedAt)) RefreshLocalAddresses();
+        list.Clear();
         lock (_lock)
         {
-            var list = new List<ConnSnapshot>(_conns.Count);
             foreach (var kv in _conns)
                 list.Add(new ConnSnapshot(kv.Key, kv.Value.Sent, kv.Value.Recv, kv.Value.LastSeen));
-            return list;
         }
     }
 
