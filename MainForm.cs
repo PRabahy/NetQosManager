@@ -63,6 +63,8 @@ internal sealed class MainForm : Form
         Height = 800;
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Segoe UI", 9f);
+        using (var icon = typeof(MainForm).Assembly.GetManifestResourceStream("app.ico"))
+            Icon = new Icon(icon!, SystemInformation.IconSize); // title bar and taskbar; the exe has its own copy
 
         _traffic.SmallImageList = BuildTreeImages();
         _traffic.Columns.Add("Process", 190);
