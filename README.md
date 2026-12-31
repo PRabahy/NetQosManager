@@ -8,6 +8,8 @@ throttle uploads with Windows Policy-based QoS, without typing `New-NetQosPolicy
 - **Live traffic per connection**: process, PID, protocol, local and remote endpoints, upload and download
   rates and totals, refreshed every second. Covers TCP and UDP over IPv4 and IPv6, including kernel traffic
   such as SMB file sharing (shown as `System`).
+- **Light when idle**: while the window is minimized or completely covered by other windows, the list stops
+  updating and only the counters are read, every 10 seconds. It catches up when the window shows again.
 - **Group by process**: a tree view with one row per process and its connections nested underneath.
 - **Sortable columns**: click a header to sort, click again to reverse.
 - **Throttle uploads**: create a QoS throttle policy from a selected row, by application and/or remote port.

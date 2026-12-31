@@ -6,9 +6,11 @@ internal sealed class MainForm : Form
 {
     private NetworkMonitor? _monitor;
     private const int RefreshMs = 1000;
-    private const int MinimizedRefreshMs = 10_000; // nobody is looking: only keep the counters current
+    private const int HiddenRefreshMs = 10_000; // nobody is looking: only keep the counters current
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = RefreshMs };
     private bool _minimized;
+    private bool _covered;     // completely behind other windows, or on another virtual desktop
+    private long _sampledAt;
 
     private readonly TrafficListView _traffic = new();
     private readonly ListView _policies = new DoubleBufferedListView { MultiSelect = true, ShowItemToolTips = true };
@@ -158,6 +160,7 @@ internal sealed class MainForm : Form
         };
 
         Resize += (_, _) => OnResized();
+        Activated += (_, _) => { if (_covered) BeginInvoke(OnTick); }; // brought to the front: catch up right away
         Load += async (_, _) => await OnLoadAsync();
         FormClosed += (_, _) =>
         {
@@ -218,12 +221,17 @@ internal sealed class MainForm : Form
         bool minimized = WindowState == FormWindowState.Minimized;
         if (minimized == _minimized) return;
         _minimized = minimized;
-        _timer.Interval = minimized ? MinimizedRefreshMs : RefreshMs;
+        _timer.Interval = minimized ? HiddenRefreshMs : RefreshMs;
         if (!minimized && _timer.Enabled) BeginInvoke(OnTick); // catch up right away, once the window is laid out
     }
 
     private void OnTick()
     {
+        // While covered, the timer keeps its pace to notice within a second when the window shows again.
+        _covered = !_minimized && WindowCover.IsHidden(Handle);
+        if (_covered && Environment.TickCount64 - _sampledAt < HiddenRefreshMs) return;
+        _sampledAt = Environment.TickCount64;
+
         if (_monitor == null)
         {
             OnTickLimited();
@@ -274,7 +282,7 @@ internal sealed class MainForm : Form
         ForgetOldRows(rows.Count);
         _monitor.Prune(120_000);
         _connRows = rows;
-        if (_minimized) return;
+        if (_minimized || _covered) return;
 
         UpdateTcpStates();
         _totals.Text = $"Total  ↑ {Fmt.Rate(rows.Sum(r => r.UpBytesPerSec)),-12}  ↓ {Fmt.Rate(rows.Sum(r => r.DownBytesPerSec))}";
@@ -328,9 +336,9 @@ internal sealed class MainForm : Form
     /// <summary>No admin: list connections from the TCP/UDP tables, total speed from the adapters.</summary>
     private void OnTickLimited()
     {
-        if (_minimized)
+        if (_minimized || _covered)
         {
-            _adapters.Sample(); // so the speed shown after restoring covers seconds, not the whole time minimized
+            _adapters.Sample(); // so the speed shown afterwards covers seconds, not the whole time hidden
             return;
         }
 
