@@ -7,11 +7,13 @@ internal readonly record struct DisplayRow(TrafficRow Row, int Image, int Indent
 
 /// <summary>
 /// Traffic list in virtual mode. Text is only formatted for rows on screen, and a refresh repaints only the
-/// rows whose text changed, so a quiet list costs next to nothing.
+/// rows whose text changed. Painting is by far the biggest cost of a refresh, so this is what keeps idle CPU low.
 /// </summary>
 internal sealed class TrafficListView : DoubleBufferedListView
 {
-    private const int LVM_GETTOPINDEX = 0x1027, LVM_GETCOUNTPERPAGE = 0x1028;
+    private const int LVM_GETTOPINDEX = 0x1027, LVM_GETCOUNTPERPAGE = 0x1028, LVM_SETITEMCOUNT = 0x102F;
+    private const int LVSICF_NOINVALIDATEALL = 1;
+    private const int WM_REFLECT_NOTIFY = 0x204E, NM_CUSTOMDRAW = -12;
 
     [DllImport("user32.dll", EntryPoint = "SendMessageW")]
     private static extern nint SendMessage(IntPtr hWnd, int msg, nint wParam, nint lParam);
@@ -37,7 +39,7 @@ internal sealed class TrafficListView : DoubleBufferedListView
         SelectedIndices.Clear();
         if (index < 0) return;
         SelectedIndices.Add(index);
-        FocusedItem = GetItem(index);
+        FocusedItem = Items[index]; // not GetItem: the control must have handed the item out for it to know its index
     }
 
     /// <summary>Shows new contents, keeping the selection and scroll position on the same rows.</summary>
@@ -58,7 +60,7 @@ internal sealed class TrafficListView : DoubleBufferedListView
         if (selected != oldSelected) SelectRow(selected);
 
         int top = IndexOfKey(topKey);
-        if (top >= 0 && top != TopIndex) TopItem = GetItem(top);
+        if (top >= 0 && top != TopIndex) TopItem = Items[top];
 
         if (!IsHandleCreated) return;
         int first = TopIndex;
@@ -66,6 +68,20 @@ internal sealed class TrafficListView : DoubleBufferedListView
         for (int i = first; i <= last; i++)
             if (!before.TryGetValue(i, out var old) || !LooksSame(old, GetItem(i)))
                 RedrawItems(i, i, invalidateOnly: true);
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        // By default every change of the row count repaints the whole list, even for rows that are off screen.
+        if (m.Msg == LVM_SETITEMCOUNT) m.LParam = LVSICF_NOINVALIDATEALL;
+
+        // WinForms handles a custom draw callback for every cell, only to support colors and fonts not used here.
+        if (m.Msg == WM_REFLECT_NOTIFY && Marshal.ReadInt32(m.LParam, 2 * IntPtr.Size) == NM_CUSTOMDRAW)
+        {
+            m.Result = 0; // CDRF_DODEFAULT
+            return;
+        }
+        base.WndProc(ref m);
     }
 
     protected override void OnRetrieveVirtualItem(RetrieveVirtualItemEventArgs e) => e.Item = GetItem(e.ItemIndex);
